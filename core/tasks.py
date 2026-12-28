@@ -123,6 +123,8 @@ def send_message(page, chat_input, message):
     lines = message.split("\\n")
 
     placeholder = chat_input.get_attribute("data-placeholder") or "发送消息"
+    # 输入文字后 data-placeholder 会消失，改用不依赖它的定位；若匹配到多个会直接报错，不会乱发
+    chat_input = page.locator('#sub-app [contenteditable="true"]:visible')
 
     def is_empty():
         # 富文本框清空后可能残留零宽字符或占位文字
