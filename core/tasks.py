@@ -6,6 +6,7 @@ from core.browser import get_browser
 from playwright.sync_api import Response
 import time
 import json
+from urllib.parse import urlparse
 
 
 complates = {}
@@ -64,13 +65,96 @@ def retry_operation(name, operation, retries=3, delay=2, *args, **kwargs):
                 raise
 
 
+# 抖音 2026-12 把私信页从 semi-* 组件换成了 im-saas-*，新版选择器在前，旧版兜底
+# 新版选择器来自 https://github.com/cosinXx/DouyinAuto-SparkFlow (MIT)
+FRIENDS_TAB = (
+    '#sub-app [class*="conversationFilterTagBartagItem"]',
+    'xpath=//*[@id="sub-app"]/div/div/div[1]/div[2]',
+)
+CONVERSATION_ITEM = (
+    '#sub-app [data-e2e="conversation-item"]',
+    'xpath=//*[@id="sub-app"]/div/div[1]/div[2]/div[2]//div[contains(@class, "semi-list-item-body semi-list-item-body-flex-start")]',
+)
+SCROLL_CONTAINER = (
+    '#sub-app .conversationConversationListwrapper',
+    'xpath=//*[@id="sub-app"]/div/div[1]/div[2]/div[2]/div/div/div[3]/div/div/div/ul/div',
+)
+CHAT_INPUT = (
+    '#sub-app [contenteditable="true"][data-placeholder="发送消息"]',
+    'xpath=//div[contains(@class, "chat-input-")]',
+)
+NICKNAME = '.conversationConversationItemtitle, span[class*="item-header-name-"]'
+SEND_BUTTON = '#sub-app .e2e-send-msg-btn, #sub-app [class*="publishBtn"]'
+
+
+def pick_selector(page, name, candidates, timeout=None, new_only=15):
+    """返回页面上实际存在的选择器；前 new_only 秒只认新版，避免加载途中误命中旧版。"""
+    timeout = (timeout or config["browserTimeout"]) / 1000
+    start = time.time()
+    while True:
+        elapsed = time.time() - start
+        usable = candidates[:1] if elapsed < min(new_only, timeout / 2) else candidates
+        for selector in usable:
+            if page.locator(selector).count() > 0:
+                return selector
+        if elapsed >= timeout:
+            raise RuntimeError(f"等待{name}超时。{describe_page(page)}")
+        time.sleep(0.5)
+
+
+def describe_page(page):
+    """区分「登录失效」和「页面改版」。日志是公开的，只输出判断结果，不输出页面内容。"""
+    path = urlparse(page.url).path
+    try:
+        text = page.locator("body").inner_text(timeout=3000)
+    except Exception:
+        text = ""
+    if "login" in path or "following/chat" not in path or any(
+        mark in text for mark in ("扫码登录", "验证码登录", "密码登录")
+    ):
+        return f"判断：登录已失效，请更新 COOKIES（当前页面 {path}）"
+    if any(mark in text for mark in ("安全验证", "滑块", "拖动")):
+        return f"判断：触发了抖音安全验证（当前页面 {path}）"
+    return f"判断：没有看到登录页，可能是页面再次改版或加载过慢（当前页面 {path}）"
+
+
+def send_message(page, chat_input, message):
+    """发送一条消息。只输入一次，不会重发；返回输入框是否已清空（即发送成功）。"""
+    lines = message.split("\\n")
+
+    placeholder = chat_input.get_attribute("data-placeholder") or "发送消息"
+
+    def is_empty():
+        # 富文本框清空后可能残留零宽字符或占位文字
+        text = chat_input.inner_text()
+        for char in ("\u200b", "\ufeff"):
+            text = text.replace(char, "")
+        return text.strip() in ("", placeholder)
+
+    chat_input.click()
+    page.keyboard.press("ControlOrMeta+A")
+    page.keyboard.press("Backspace")
+    for i, line in enumerate(lines):
+        chat_input.type(line)
+        if i < len(lines) - 1:
+            chat_input.press("Shift+Enter")
+    time.sleep(0.5)
+    if is_empty():
+        raise RuntimeError("消息没有输入到聊天框")
+
+    chat_input.press("Enter")
+    time.sleep(3)
+    if is_empty():
+        return True
+    button = page.locator(SEND_BUTTON).first
+    if button.count() > 0 and button.is_visible():
+        button.click(timeout=5000)
+        time.sleep(3)
+    return is_empty()
+
+
 def scroll_and_select_user(page, username, targets):
     """尝试滚动并查找用户名"""
-    # 定义目标元素和滚动容器的选择器
-    friends_tab_selector = 'xpath=//*[@id="sub-app"]/div/div/div[1]/div[2]'
-    target_selector = 'xpath=//*[@id="sub-app"]/div/div[1]/div[2]/div[2]//div[contains(@class, "semi-list-item-body semi-list-item-body-flex-start")]'
-    scrollable_friends_selector = 'xpath=//*[@id="sub-app"]/div/div[1]/div[2]/div[2]/div/div/div[3]/div/div/div/ul/div'
-    
     # [修复] 使用模糊匹配 no-more-tip- 前缀，不再依赖精确哈希后缀
     # 同时增加文本匹配作为兜底
     no_more_selector = 'xpath=//div[contains(@class, "no-more-tip-")]'
@@ -81,15 +165,15 @@ def scroll_and_select_user(page, username, targets):
 
     logger.debug(f"账号 {username} 点击进入好友标签页")
     # 点击好友标签页
-    page.wait_for_selector(friends_tab_selector)
-    page.locator(friends_tab_selector).click()
+    friends_tab_selector = pick_selector(page, "好友标签页", FRIENDS_TAB)
+    page.locator(friends_tab_selector).first.click()
 
     logger.debug(f"账号 {username} 进入好友列表页面")
 
-    # 确保第一个好友元素加载完成
-    first_friend_selector = 'xpath=//*[@id="sub-app"]/div/div/div[2]/div[2]/div/div/div[1]/div/div/div/ul/div/div/div[1]/li/div'
-    page.wait_for_selector(first_friend_selector)
-    page.locator(first_friend_selector).click()  # 点击第一个好友，确保列表激活
+    # 确保第一个好友元素加载完成，点击以激活列表
+    target_selector = pick_selector(page, "好友列表", CONVERSATION_ITEM)
+    page.locator(target_selector).first.click()
+    scrollable_friends_selector = pick_selector(page, "好友列表滚动区域", SCROLL_CONTAINER)
 
     logger.debug(f"账号 {username} 已激活好友列表，开始滚动查找目标好友")
 
@@ -113,10 +197,8 @@ def scroll_and_select_user(page, username, targets):
         for element in target_elements:
             try:
                 # 查找子元素 span，模糊匹配 class
-                span = element.locator(
-                    """xpath=.//span[contains(@class, "item-header-name-")]"""
-                )
-                targetName = span.inner_text()
+                span = element.locator(NICKNAME).first
+                targetName = span.inner_text(timeout=3000).strip()
 
                 if targetName in found_targets:
                     continue  # 已处理过，跳过
@@ -183,7 +265,7 @@ def scroll_and_select_user(page, username, targets):
             # 4. 滚动容器
             scrollable_element = page.locator(
                 scrollable_friends_selector
-            ).element_handle()
+            ).first.element_handle()
             
             if scrollable_element:
                 # [修复] 记录滚动前的 scrollTop，用于检测是否真的滚动了
@@ -246,28 +328,23 @@ def do_user_task(browser, username, cookies, targets):
 
         logger.debug(f"账号 {username} 开始发送消息")
         # 滚动并选择用户
-        for username in scroll_and_select_user(page, username, targets):
-            logger.debug(f"账号 {username} 已选中好友 {username} 发送消息")
-            # 等待聊天输入框元素加载完成，使用更稳定的属性选择器
-            chat_input_selector = "xpath=//div[contains(@class, 'chat-input-')]"
-            page.wait_for_selector(chat_input_selector, timeout=config["browserTimeout"])
-            chat_input = page.locator(chat_input_selector)
-
-            # 在 chat-input-dccKiL 中输入内容
+        sent = 0
+        for friend in scroll_and_select_user(page, username, targets):
+            logger.debug(f"账号 {username} 已选中好友 {friend}")
+            time.sleep(2)  # 等聊天窗口切换到该好友，避免发到上一个会话
+            chat_input_selector = pick_selector(page, "聊天输入框", CHAT_INPUT)
             message = build_message()
-            for line in message.split("\\n"):
-                chat_input.type(line)  # 输入每一行
-                # 如果不是最后一行，模拟 Shift+Enter 插入换行
-                if line != message.split("\\n")[-1]:
-                    chat_input.press("Shift+Enter")  # 模拟 Shift+Enter 插入换行
-
-            logger.debug(
-                f"账号 {username} 准备发送消息给好友 {username}：\n\t{message}"
-            )
-            logger.debug(f"账号 {username} 给好友 {username} 发送消息完成")
-            # 模拟按下回车键发送消息
-            chat_input.press("Enter")
+            logger.debug(f"账号 {username} 准备发送消息给好友 {friend}：\n\t{message}")
+            if send_message(page, page.locator(chat_input_selector).first, message):
+                sent += 1
+                logger.info(f"账号 {username} 第 {sent} 位好友发送成功")
+            else:
+                logger.error(f"账号 {username} 有一位好友的消息未能确认发出，已跳过，不重发")
             time.sleep(2)  # 发送完等待一会儿
+
+        logger.info(f"账号 {username} 共 {len(set(targets))} 位目标好友，成功 {sent} 位")
+        if sent < len(set(targets)):
+            raise RuntimeError("有好友未发送成功：请检查昵称是否已更改，或把 LOG_LEVEL 设为 Debug 查看")
 
         context.close()  # 任务完成后关闭上下文
 
@@ -298,6 +375,3 @@ def runTasks():
         browser.close()
         
         playwright.stop()
-
-        
-
